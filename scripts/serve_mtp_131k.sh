@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# RECOMMENDED. NemoChonk Nano on 4x RTX 3090, TP4: MTP 3 + CUDA graphs, 131,072 context.
-# KV pool 170,225 tokens. 262K + MTP does not fit on 24 GB cards (see README, known limits).
+# LEGACY BASELINE (superseded by scripts/serve.sh). Keeps BF16 trunk + BF16 KV at 131,072 context.
+# For the default 262K + MTP 3 config (205-208 tok/s, 969,895 KV tokens), use ./scripts/serve.sh.
 # All four GPUs must be free.
 #
 #   ./scripts/serve_mtp_131k.sh                      # foreground

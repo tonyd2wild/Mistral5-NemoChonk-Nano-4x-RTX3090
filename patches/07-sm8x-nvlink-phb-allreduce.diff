@@ -1,0 +1,722 @@
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index 6f898f8..034fb5f 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
++
+ import torch
+ from torch.distributed import ProcessGroup
+ 
+@@ -96,6 +98,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
+             FlashInferPcieIpcAllReduce,
+         )
++        from vllm.distributed.device_communicators.nvlink_phb_all_reduce import (
++            NvlinkPhbAllReduce,
++        )
+         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+         from vllm.distributed.device_communicators.quick_all_reduce import (
+             QuickAllReduce,
+@@ -116,6 +121,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         self.symm_mem_comm: SymmMemCommunicator | None = None
+         self.fi_ar_comm: FlashInferAllReduce | None = None
+         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
++        self.nvlink_phb_ar_comm: NvlinkPhbAllReduce | None = None
+         self.aiter_ar_comm: AiterCustomAllreduce | None = None
+         self.use_aiter_ag_rs: bool = False
+         self.use_aiter_tp_all_gather: bool = False
+@@ -147,6 +153,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
+                 device=self.device,
+             )
+ 
++        if (
++            os.environ.get("VLLM_NVLINK_PHB_ALLREDUCE", "0") == "1"
++            and self.world_size == 4
++            and unique_name.startswith("tp")
++            and not envs.VLLM_BATCH_INVARIANT
++        ):
++            self.nvlink_phb_ar_comm = NvlinkPhbAllReduce(
++                group=self.cpu_group,
++                device=self.device,
++            )
++
+         if self.use_aiter_allreduce and self.world_size > 1:
+             self.aiter_ar_comm = AiterCustomAllreduce(
+                 group=self.cpu_group,
+@@ -326,6 +343,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         depends on the input tensor.
+         """
+         all_potential_ar_backends = [
++            "NVLINK_PHB",
+             "FLASHINFER_PCIE_IPC",
+             "FLASHINFER",
+             "NCCL_SYMM_MEM",
+@@ -336,6 +354,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
+             "PYNCCL",
+         ]
+         enabled_ar_backends: list[str] = []
++        if (
++            self.nvlink_phb_ar_comm is not None
++            and not self.nvlink_phb_ar_comm.disabled
++        ):
++            enabled_ar_backends.append("NVLINK_PHB")
+         if (
+             self.fi_pcie_ipc_ar_comm is not None
+             and not self.fi_pcie_ipc_ar_comm.disabled
+@@ -422,6 +445,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
+             out = qr_comm.quick_all_reduce(input_)
+             assert out is not None
+             return out
++        nvlink_phb_ar_comm = self.nvlink_phb_ar_comm
++        if nvlink_phb_ar_comm is not None and nvlink_phb_ar_comm.should_use(input_):
++            return nvlink_phb_ar_comm.all_reduce(input_)
+         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
+         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
+             return fi_pcie_ipc_ar_comm.all_reduce(input_)
+@@ -889,6 +915,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         if self.fi_ar_comm is not None:
+             self.fi_ar_comm.destroy()
+             self.fi_ar_comm = None
++        if self.nvlink_phb_ar_comm is not None:
++            self.nvlink_phb_ar_comm.destroy()
++            self.nvlink_phb_ar_comm = None
+         if self.fi_pcie_ipc_ar_comm is not None:
+             self.fi_pcie_ipc_ar_comm.destroy()
+             self.fi_pcie_ipc_ar_comm = None
+diff --git a/vllm/distributed/device_communicators/nvlink_phb_all_reduce.py b/vllm/distributed/device_communicators/nvlink_phb_all_reduce.py
+new file mode 100644
+index 0000000..c59a2a5
+--- /dev/null
++++ b/vllm/distributed/device_communicators/nvlink_phb_all_reduce.py
+@@ -0,0 +1,627 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Hierarchical NVLink + zero-copy pinned-host all-reduce for 2x NVLink-paired TP4.
++
++Designed for topologies like 4x RTX 3090 where GPU0<->GPU1 and GPU2<->GPU3 have
++NVLink P2P access, while cross-pair traffic traverses a PCIe host bridge without
++P2P (`can_device_access_peer == False`). Uses CUDA IPC within each NVLink pair
++and a shared POSIX mmap'd `cudaHostRegisterMapped` buffer across pairs, with a
++2-channel split so all 4 GPUs drive NVLink and PCIe in parallel.
++"""
++
++import ctypes
++import glob
++import mmap
++import os
++import sys
++import uuid
++
++import torch
++import torch.distributed as dist
++from torch.distributed import ProcessGroup
++
++from vllm.distributed.parallel_state import in_the_same_node_as
++from vllm.logger import init_logger
++from vllm.platforms import current_platform
++
++logger = init_logger(__name__)
++
++_NUM_SLOTS = 8
++_MAX_CTAS = 16
++_MAX_BYTES = 512 * 1024  # 512 KiB
++_SLOT_STRIDE_VEC = _MAX_BYTES // 16
++
++
++class _IpcHandle(ctypes.Structure):
++    _fields_ = [("reserved", ctypes.c_char * 64)]
++
++
++_CUDA_SRC = r"""
++typedef unsigned int uint32_t;
++typedef unsigned short uint16_t;
++
++struct __align__(16) u4_t { uint32_t x, y, z, w; };
++
++__device__ __forceinline__ float bf16_to_f32(uint16_t h) {
++    uint32_t u = ((uint32_t)h) << 16;
++    return __uint_as_float(u);
++}
++__device__ __forceinline__ uint16_t f32_to_bf16(float f) {
++    uint16_t h;
++    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(f));
++    return h;
++}
++__device__ __forceinline__ float fp16_to_f32(uint16_t h) {
++    float f;
++    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
++    return f;
++}
++__device__ __forceinline__ uint16_t f32_to_fp16(float f) {
++    uint16_t h;
++    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
++    return h;
++}
++template<bool IS_BF16>
++__device__ __forceinline__ void add_vec8(u4_t a, u4_t b, u4_t &out) {
++    uint16_t *pa = (uint16_t *)&a;
++    uint16_t *pb = (uint16_t *)&b;
++    uint16_t *po = (uint16_t *)&out;
++    #pragma unroll
++    for (int i = 0; i < 8; i++) {
++        if constexpr (IS_BF16) {
++            po[i] = f32_to_bf16(bf16_to_f32(pa[i]) + bf16_to_f32(pb[i]));
++        } else {
++            po[i] = f32_to_fp16(fp16_to_f32(pa[i]) + fp16_to_f32(pb[i]));
++        }
++    }
++}
++__device__ __forceinline__ void st_rel_sys(volatile uint32_t *ptr, uint32_t val) {
++    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
++}
++__device__ __forceinline__ uint32_t ld_acq_sys(volatile uint32_t *ptr) {
++    uint32_t val;
++    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
++    return val;
++}
++__device__ __forceinline__ void st_rel_gpu(volatile uint32_t *ptr, uint32_t val) {
++    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
++}
++__device__ __forceinline__ uint32_t ld_acq_gpu(volatile uint32_t *ptr) {
++    uint32_t val;
++    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
++    return val;
++}
++
++#define NUM_SLOTS 8
++#define MAX_CTAS 16
++
++template<bool IS_BF16>
++__device__ __forceinline__ void allreduce_2chan_impl(
++    const u4_t * __restrict__ inp,
++    u4_t * __restrict__ out,
++    u4_t * __restrict__ my_ipc_in,
++    u4_t * __restrict__ peer_ipc_in,
++    u4_t * __restrict__ my_ipc_out,
++    u4_t * __restrict__ peer_ipc_out,
++    volatile uint32_t * __restrict__ my_nv_flags,
++    volatile uint32_t * __restrict__ peer_nv_flags,
++    u4_t * __restrict__ host_buf,
++    volatile uint32_t * __restrict__ host_flags,
++    uint32_t * __restrict__ seq_counters,
++    int n_vec,
++    int slot_stride_vec,
++    int pair_id,
++    int lane_id
++) {
++    int bid = blockIdx.x;
++    int gdim = gridDim.x;
++    int tid = threadIdx.x;
++    int bdim = blockDim.x;
++
++    __shared__ uint32_t s_seq;
++    if (tid == 0) {
++        s_seq = seq_counters[bid] + 1;
++    }
++    __syncthreads();
++    uint32_t seq = s_seq;
++    uint32_t slot = seq & (NUM_SLOTS - 1);
++
++    int chunk = (n_vec + gdim - 1) / gdim;
++    int start = bid * chunk;
++    int end = start + chunk;
++    if (end > n_vec) end = n_vec;
++
++    int slot_off = slot * slot_stride_vec;
++    int flag_in_idx = (slot * 2 + 0) * MAX_CTAS + bid;
++    int flag_out_idx = (slot * 2 + 1) * MAX_CTAS + bid;
++    int host_stride_vec = NUM_SLOTS * slot_stride_vec;
++    u4_t *my_host = host_buf + pair_id * host_stride_vec + slot_off;
++    u4_t *other_host = host_buf + (1 - pair_id) * host_stride_vec + slot_off;
++    volatile uint32_t *my_hflag = host_flags + (pair_id * NUM_SLOTS + slot) * MAX_CTAS + bid;
++    volatile uint32_t *other_hflag = host_flags + ((1 - pair_id) * NUM_SLOTS + slot) * MAX_CTAS + bid;
++
++    int owner = bid & 1;
++    if (lane_id != owner) {
++        u4_t *dst = my_ipc_in + slot_off;
++        for (int i = start + tid; i < end; i += bdim) {
++            dst[i] = inp[i];
++        }
++        __syncthreads();
++        if (tid == 0) {
++            __threadfence_system();
++            st_rel_gpu(&peer_nv_flags[flag_in_idx], seq);
++            while (ld_acq_gpu(&my_nv_flags[flag_out_idx]) < seq) {}
++        }
++        __syncthreads();
++        u4_t *src = my_ipc_out + slot_off;
++        for (int i = start + tid; i < end; i += bdim) {
++            out[i] = src[i];
++        }
++    } else {
++        if (tid == 0) {
++            while (ld_acq_gpu(&my_nv_flags[flag_in_idx]) < seq) {}
++        }
++        __syncthreads();
++        u4_t *pin = peer_ipc_in + slot_off;
++        u4_t *local_tmp = my_ipc_out + slot_off;
++        for (int i = start + tid; i < end; i += bdim) {
++            u4_t s;
++            add_vec8<IS_BF16>(inp[i], pin[i], s);
++            local_tmp[i] = s;
++            my_host[i] = s;
++        }
++        __syncthreads();
++        if (tid == 0) {
++            __threadfence_system();
++            st_rel_sys(my_hflag, seq);
++            while (ld_acq_sys(other_hflag) < seq) {}
++        }
++        __syncthreads();
++        u4_t *pout = peer_ipc_out + slot_off;
++        for (int i = start + tid; i < end; i += bdim) {
++            u4_t tot;
++            add_vec8<IS_BF16>(local_tmp[i], other_host[i], tot);
++            out[i] = tot;
++            pout[i] = tot;
++        }
++        __syncthreads();
++        if (tid == 0) {
++            __threadfence_system();
++            st_rel_gpu(&peer_nv_flags[flag_out_idx], seq);
++        }
++    }
++    if (tid == 0) {
++        seq_counters[bid] = seq;
++    }
++}
++
++extern "C" __global__ void allreduce_2chan_bf16(
++    const u4_t * __restrict__ inp, u4_t * __restrict__ out,
++    u4_t * __restrict__ my_ipc_in, u4_t * __restrict__ peer_ipc_in,
++    u4_t * __restrict__ my_ipc_out, u4_t * __restrict__ peer_ipc_out,
++    volatile uint32_t * __restrict__ my_nv_flags, volatile uint32_t * __restrict__ peer_nv_flags,
++    u4_t * __restrict__ host_buf, volatile uint32_t * __restrict__ host_flags,
++    uint32_t * __restrict__ seq_counters,
++    int n_vec, int slot_stride_vec, int pair_id, int lane_id
++) {
++    allreduce_2chan_impl<true>(
++        inp, out, my_ipc_in, peer_ipc_in, my_ipc_out, peer_ipc_out,
++        my_nv_flags, peer_nv_flags, host_buf, host_flags, seq_counters,
++        n_vec, slot_stride_vec, pair_id, lane_id
++    );
++}
++
++extern "C" __global__ void allreduce_2chan_fp16(
++    const u4_t * __restrict__ inp, u4_t * __restrict__ out,
++    u4_t * __restrict__ my_ipc_in, u4_t * __restrict__ peer_ipc_in,
++    u4_t * __restrict__ my_ipc_out, u4_t * __restrict__ peer_ipc_out,
++    volatile uint32_t * __restrict__ my_nv_flags, volatile uint32_t * __restrict__ peer_nv_flags,
++    u4_t * __restrict__ host_buf, volatile uint32_t * __restrict__ host_flags,
++    uint32_t * __restrict__ seq_counters,
++    int n_vec, int slot_stride_vec, int pair_id, int lane_id
++) {
++    allreduce_2chan_impl<false>(
++        inp, out, my_ipc_in, peer_ipc_in, my_ipc_out, peer_ipc_out,
++        my_nv_flags, peer_nv_flags, host_buf, host_flags, seq_counters,
++        n_vec, slot_stride_vec, pair_id, lane_id
++    );
++}
++"""
++
++
++def _find_lib(candidates: list[str]) -> str | None:
++    for pattern in candidates:
++        matches = sorted(glob.glob(pattern, recursive=True))
++        if matches:
++            return matches[0]
++    return None
++
++
++class NvlinkPhbAllReduce:
++    """TP4 hierarchical NVLink + mapped-pinned-host all-reduce."""
++
++    def __init__(self, group: ProcessGroup, device: torch.device) -> None:
++        self.disabled = True
++        self.group = group
++        self.device = torch.device(device)
++        self.world_size = dist.get_world_size(group)
++        self.rank = dist.get_rank(group)
++        self.max_bytes = _MAX_BYTES
++
++        self._libc = None
++        self._libcuda = None
++        self._libcudart = None
++        self._my_ipc_base = ctypes.c_void_p()
++        self._peer_ipc_base = ctypes.c_void_p()
++        self._mm: mmap.mmap | None = None
++        self._host_ptr: int = 0
++        self._host_dev_ptr = ctypes.c_void_p()
++        self._mod = ctypes.c_void_p()
++        self._fn_bf16 = ctypes.c_void_p()
++        self._fn_fp16 = ctypes.c_void_p()
++        self._seq_counters: torch.Tensor | None = None
++
++        if self.world_size != 4 or not current_platform.is_cuda():
++            return
++        if not all(in_the_same_node_as(group, source_rank=0)):
++            return
++
++        dev_idx = self.device.index
++        if dev_idx is None:
++            dev_idx = torch.cuda.current_device()
++            self.device = torch.device(f"cuda:{dev_idx}")
++
++        # Gather visible device indices across ranks to inspect NVLink pair topology.
++        all_devs: list[int | None] = [None] * 4
++        dist.all_gather_object(all_devs, dev_idx, group=group)
++        peers = [
++            r
++            for r in range(4)
++            if r != self.rank and torch.cuda.can_device_access_peer(dev_idx, all_devs[r])  # type: ignore[arg-type]
++        ]
++        all_peers: list[list[int] | None] = [None] * 4
++        dist.all_gather_object(all_peers, peers, group=group)
++        if not all(isinstance(p, list) and len(p) == 1 for p in all_peers):
++            return
++        peer = peers[0]
++        # Verify disjoint pairs: peer's peer must be self.rank.
++        if all_peers[peer][0] != self.rank:  # type: ignore[index]
++            return
++
++        nvrtc_path = _find_lib(
++            [
++                f"{sys.prefix}/lib/**/libnvrtc.so*",
++                "/usr/local/cuda/lib64/libnvrtc.so*",
++                "/usr/lib/**/libnvrtc.so*",
++            ]
++        )
++        cudart_path = _find_lib(
++            [
++                f"{sys.prefix}/lib/**/nvidia/cu*/lib/libcudart.so*",
++                f"{sys.prefix}/lib/**/libcudart.so*",
++                "/usr/local/cuda/lib64/libcudart.so*",
++                "/usr/lib/**/libcudart.so*",
++            ]
++        )
++        if nvrtc_path is None or cudart_path is None:
++            logger.warning_once(
++                "NvlinkPhbAllReduce disabled: libnvrtc or libcudart not found."
++            )
++            return
++
++        try:
++            libcuda = ctypes.CDLL("libcuda.so.1")
++            libnvrtc = ctypes.CDLL(nvrtc_path)
++            libcudart = ctypes.CDLL(cudart_path)
++            libc = ctypes.CDLL("libc.so.6")
++        except OSError as exc:
++            logger.warning_once("NvlinkPhbAllReduce disabled: %s", exc)
++            return
++
++        libc.shm_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint]
++        libc.shm_open.restype = ctypes.c_int
++        libc.shm_unlink.argtypes = [ctypes.c_char_p]
++        libc.shm_unlink.restype = ctypes.c_int
++        libc.ftruncate.argtypes = [ctypes.c_int, ctypes.c_longlong]
++        libc.ftruncate.restype = ctypes.c_int
++        libc.close.argtypes = [ctypes.c_int]
++
++        libcudart.cudaSetDevice.argtypes = [ctypes.c_int]
++        libcudart.cudaMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
++        libcudart.cudaFree.argtypes = [ctypes.c_void_p]
++        libcudart.cudaMemset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
++        libcudart.cudaIpcGetMemHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
++        libcudart.cudaIpcOpenMemHandle.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            _IpcHandle,
++            ctypes.c_uint,
++        ]
++        libcudart.cudaIpcCloseMemHandle.argtypes = [ctypes.c_void_p]
++        libcudart.cudaDeviceEnablePeerAccess.argtypes = [ctypes.c_int, ctypes.c_uint]
++        libcudart.cudaHostRegister.argtypes = [
++            ctypes.c_void_p,
++            ctypes.c_size_t,
++            ctypes.c_uint,
++        ]
++        libcudart.cudaHostUnregister.argtypes = [ctypes.c_void_p]
++        libcudart.cudaHostGetDevicePointer.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_void_p,
++            ctypes.c_uint,
++        ]
++
++        libnvrtc.nvrtcCreateProgram.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_char_p,
++            ctypes.c_char_p,
++            ctypes.c_int,
++            ctypes.c_void_p,
++            ctypes.c_void_p,
++        ]
++        libnvrtc.nvrtcCompileProgram.argtypes = [
++            ctypes.c_void_p,
++            ctypes.c_int,
++            ctypes.POINTER(ctypes.c_char_p),
++        ]
++        libnvrtc.nvrtcGetCUBINSize.argtypes = [
++            ctypes.c_void_p,
++            ctypes.POINTER(ctypes.c_size_t),
++        ]
++        libnvrtc.nvrtcGetCUBIN.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
++        libnvrtc.nvrtcGetProgramLogSize.argtypes = [
++            ctypes.c_void_p,
++            ctypes.POINTER(ctypes.c_size_t),
++        ]
++        libnvrtc.nvrtcGetProgramLog.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
++        libnvrtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
++
++        libcuda.cuModuleLoadDataEx.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_char_p,
++            ctypes.c_uint,
++            ctypes.c_void_p,
++            ctypes.c_void_p,
++        ]
++        libcuda.cuModuleUnload.argtypes = [ctypes.c_void_p]
++        libcuda.cuModuleGetFunction.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_void_p,
++            ctypes.c_char_p,
++        ]
++        libcuda.cuLaunchKernel.argtypes = [
++            ctypes.c_void_p,
++            ctypes.c_uint,
++            ctypes.c_uint,
++            ctypes.c_uint,
++            ctypes.c_uint,
++            ctypes.c_uint,
++            ctypes.c_uint,
++            ctypes.c_uint,
++            ctypes.c_void_p,
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_void_p,
++        ]
++
++        self._libc = libc
++        self._libcuda = libcuda
++        self._libcudart = libcudart
++
++        pair0 = tuple(sorted([0, all_peers[0][0]]))  # type: ignore[index]
++        self.pair_id = 0 if self.rank in pair0 else 1
++        self.lane_id = 0 if self.rank < peer else 1
++
++        libcudart.cudaSetDevice(dev_idx)
++        _ = torch.empty(1, device=self.device)
++        err = libcudart.cudaDeviceEnablePeerAccess(all_devs[peer], 0)  # type: ignore[arg-type]
++        if err not in (0, 704):
++            logger.warning_once("NvlinkPhbAllReduce peer access err=%d", err)
++            return
++
++        # Compile sm_XX kernel via NVRTC matching current GPU capability.
++        major, minor = torch.cuda.get_device_capability(dev_idx)
++        arch_opt = f"--gpu-architecture=sm_{major}{minor}".encode()
++        prog = ctypes.c_void_p()
++        if libnvrtc.nvrtcCreateProgram(
++            ctypes.byref(prog), _CUDA_SRC.encode(), b"ar_phb.cu", 0, None, None
++        ) != 0:
++            return
++        opts = (ctypes.c_char_p * 1)(arch_opt)
++        if libnvrtc.nvrtcCompileProgram(prog, 1, opts) != 0:
++            sz = ctypes.c_size_t()
++            libnvrtc.nvrtcGetProgramLogSize(prog, ctypes.byref(sz))
++            buf = ctypes.create_string_buffer(sz.value)
++            libnvrtc.nvrtcGetProgramLog(prog, buf)
++            logger.warning_once(
++                "NvlinkPhbAllReduce NVRTC compile failed: %s", buf.value.decode()
++            )
++            libnvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
++            return
++        sz = ctypes.c_size_t()
++        libnvrtc.nvrtcGetCUBINSize(prog, ctypes.byref(sz))
++        cubin = ctypes.create_string_buffer(sz.value)
++        libnvrtc.nvrtcGetCUBIN(prog, cubin)
++        libnvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
++        if libcuda.cuModuleLoadDataEx(
++            ctypes.byref(self._mod), cubin.raw, 0, None, None
++        ) != 0:
++            return
++        if (
++            libcuda.cuModuleGetFunction(
++                ctypes.byref(self._fn_bf16), self._mod, b"allreduce_2chan_bf16"
++            )
++            != 0
++            or libcuda.cuModuleGetFunction(
++                ctypes.byref(self._fn_fp16), self._mod, b"allreduce_2chan_fp16"
++            )
++            != 0
++        ):
++            return
++
++        # Allocate GPU IPC buffers: [in_slots | out_slots | flags]
++        self._ipc_in_bytes = _NUM_SLOTS * _MAX_BYTES
++        self._ipc_out_bytes = _NUM_SLOTS * _MAX_BYTES
++        ipc_flag_bytes = _NUM_SLOTS * 2 * _MAX_CTAS * 4
++        tot_ipc = self._ipc_in_bytes + self._ipc_out_bytes + ipc_flag_bytes
++        if libcudart.cudaMalloc(ctypes.byref(self._my_ipc_base), tot_ipc) != 0:
++            return
++        libcudart.cudaMemset(self._my_ipc_base, 0, tot_ipc)
++        handle = ctypes.create_string_buffer(64)
++        if libcudart.cudaIpcGetMemHandle(handle, self._my_ipc_base) != 0:
++            return
++
++        handles: list[bytes | None] = [None] * 4
++        dist.all_gather_object(handles, handle.raw, group=group)
++        peer_h = _IpcHandle.from_buffer_copy(handles[peer])  # type: ignore[arg-type]
++        if (
++            libcudart.cudaIpcOpenMemHandle(
++                ctypes.byref(self._peer_ipc_base), peer_h, 1
++            )
++            != 0
++        ):
++            return
++
++        # Shared POSIX shm pinned-mapped buffer across both pairs
++        self._host_buf_bytes = 2 * _NUM_SLOTS * _MAX_BYTES
++        host_flag_bytes = 2 * _NUM_SLOTS * _MAX_CTAS * 4
++        tot_host = self._host_buf_bytes + host_flag_bytes
++        shm_name = (
++            [f"/vllm_ar_phb_{os.getpid()}_{uuid.uuid4().hex[:8]}"]
++            if self.rank == 0
++            else [None]
++        )
++        dist.broadcast_object_list(shm_name, src=0, group=group)
++        shm_b = shm_name[0].encode()  # type: ignore[union-attr]
++        if self.rank == 0:
++            fd = libc.shm_open(shm_b, os.O_CREAT | os.O_RDWR | os.O_EXCL, 0o600)
++            assert fd >= 0, "shm_open failed"
++            assert libc.ftruncate(fd, tot_host) == 0
++        else:
++            fd = -1
++        dist.barrier(group=group)
++        if self.rank != 0:
++            fd = libc.shm_open(shm_b, os.O_RDWR, 0o600)
++            assert fd >= 0, "shm_open child failed"
++        mm = mmap.mmap(fd, tot_host, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
++        libc.close(fd)
++        dist.barrier(group=group)
++        if self.rank == 0:
++            libc.shm_unlink(shm_b)
++            ctypes.memset(ctypes.addressof(ctypes.c_char.from_buffer(mm)), 0, tot_host)
++        dist.barrier(group=group)
++
++        self._mm = mm
++        self._host_ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
++        if libcudart.cudaHostRegister(ctypes.c_void_p(self._host_ptr), tot_host, 3) != 0:
++            return
++        if (
++            libcudart.cudaHostGetDevicePointer(
++                ctypes.byref(self._host_dev_ptr), ctypes.c_void_p(self._host_ptr), 0
++            )
++            != 0
++        ):
++            return
++
++        self._seq_counters = torch.zeros(
++            _MAX_CTAS, dtype=torch.int32, device=self.device
++        )
++
++        self._my_in = self._my_ipc_base.value
++        self._my_out = self._my_in + self._ipc_in_bytes
++        self._my_fl = self._my_out + self._ipc_out_bytes
++        self._pe_in = self._peer_ipc_base.value
++        self._pe_out = self._pe_in + self._ipc_in_bytes
++        self._pe_fl = self._pe_out + self._ipc_out_bytes
++        self._h_buf = self._host_dev_ptr.value
++        self._h_fl = self._h_buf + self._host_buf_bytes
++
++        self.disabled = False
++        logger.info_once(
++            "Enabled NVLink+PHB hierarchical TP4 all-reduce (max_bytes=%d KiB).",
++            _MAX_BYTES // 1024,
++        )
++
++    def should_use(self, inp: torch.Tensor) -> bool:
++        if self.disabled:
++            return False
++        if not inp.is_cuda or not inp.is_contiguous():
++            return False
++        if inp.dtype not in (torch.bfloat16, torch.float16):
++            return False
++        numel = inp.numel()
++        if numel == 0 or (numel & 7) != 0:
++            return False
++        return numel * 2 <= self.max_bytes
++
++    def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
++        out = torch.empty_like(inp)
++        numel = inp.numel()
++        n_vec = numel >> 3
++        if numel <= 4096:
++            gdim = 2
++        elif numel <= 24576:
++            gdim = 4
++        elif numel <= 131072:
++            gdim = 8
++        else:
++            gdim = 16
++
++        fn = self._fn_bf16 if inp.dtype == torch.bfloat16 else self._fn_fp16
++        stream = current_platform.current_stream(self.device).cuda_stream
++        a_inp = ctypes.c_void_p(inp.data_ptr())
++        a_out = ctypes.c_void_p(out.data_ptr())
++        a_mi = ctypes.c_void_p(self._my_in)
++        a_pi = ctypes.c_void_p(self._pe_in)
++        a_mo = ctypes.c_void_p(self._my_out)
++        a_po = ctypes.c_void_p(self._pe_out)
++        a_mf = ctypes.c_void_p(self._my_fl)
++        a_pf = ctypes.c_void_p(self._pe_fl)
++        a_hb = ctypes.c_void_p(self._h_buf)
++        a_hf = ctypes.c_void_p(self._h_fl)
++        a_sc = ctypes.c_void_p(self._seq_counters.data_ptr())  # type: ignore[union-attr]
++        a_nv = ctypes.c_int(n_vec)
++        a_ss = ctypes.c_int(_SLOT_STRIDE_VEC)
++        a_pid = ctypes.c_int(self.pair_id)
++        a_lid = ctypes.c_int(self.lane_id)
++        args_tup = (
++            a_inp,
++            a_out,
++            a_mi,
++            a_pi,
++            a_mo,
++            a_po,
++            a_mf,
++            a_pf,
++            a_hb,
++            a_hf,
++            a_sc,
++            a_nv,
++            a_ss,
++            a_pid,
++            a_lid,
++        )
++        params = (ctypes.c_void_p * 15)(*[ctypes.addressof(x) for x in args_tup])
++        res = self._libcuda.cuLaunchKernel(
++            fn, gdim, 1, 1, 512, 1, 1, 0, ctypes.c_void_p(stream), params, None
++        )
++        if res != 0:
++            raise RuntimeError(f"NvlinkPhbAllReduce cuLaunchKernel failed: {res}")
++        return out
++
++    def destroy(self) -> None:
++        if self._libcudart is not None:
++            if self._peer_ipc_base.value:
++                self._libcudart.cudaIpcCloseMemHandle(self._peer_ipc_base)
++                self._peer_ipc_base = ctypes.c_void_p()
++            if self._my_ipc_base.value:
++                self._libcudart.cudaFree(self._my_ipc_base)
++                self._my_ipc_base = ctypes.c_void_p()
++            if self._host_ptr:
++                self._libcudart.cudaHostUnregister(ctypes.c_void_p(self._host_ptr))
++                self._host_ptr = 0
++        if self._mm is not None:
++            self._mm.close()
++            self._mm = None
++        if self._libcuda is not None and self._mod.value:
++            self._libcuda.cuModuleUnload(self._mod)
++            self._mod = ctypes.c_void_p()
++        self.disabled = True

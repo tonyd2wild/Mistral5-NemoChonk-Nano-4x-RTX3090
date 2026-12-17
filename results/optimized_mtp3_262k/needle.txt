@@ -1,0 +1,2 @@
+prompt 99694 tok, depth 0.5, 30.6s, expected 2530-TUNDRA, got '2530-TUNDRA' -> PASS
+prompt 249819 tok, depth 0.5, 83.2s, expected 3756-BASALT, got '3756-BASALT' -> PASS

@@ -4,7 +4,8 @@
 #   phase2_try2_gmu096.log  MTP 3 + graphs at 262K, gmu 0.96, mnbt 4096  -> does not fit
 #   phase2.log              scripts/serve_mtp_131k.sh
 #   phase2b_nomtp.log       graphs, no MTP, 131K (the benchmarked no-MTP run)
-#   phase2c_nomtp_262k.log  scripts/serve_nomtp_262k.sh
+#   phase2c_nomtp_262k.log  scripts/serve_nomtp_262k.sh (legacy BF16 trunk/KV)
+#   phase3_fast.log         scripts/serve.sh (recommended default: W8A16 trunk + INT8 KV/indexer + NVLink/PHB AR + MTP 3 + 262K)
 ==== phase1.log
 WARNING 12-17 14:23:36 [custom_all_reduce.py:280] Custom allreduce is disabled because it's not supported on more than two PCIe-only GPUs. To silence this warning, specify disable_custom_all_reduce=True explicitly.
 INFO 12-17 14:24:26 [utils.py:486] Backends selected for MistralLarge5ForConditionalGeneration ($MODEL_DIR):
@@ -114,3 +115,29 @@ INFO 12-17 15:00:11 [gpu_worker.py:901] Available KV cache memory: 7.1 GiB
 INFO 12-17 15:00:21 [model_runner.py:1295] Graph capturing finished in 5 secs, took 0.31 GiB
 INFO 12-17 15:00:22 [extensible_kv_cache.py:742] Memory after warmup: 7.61 GiB free, 0.0 GiB committed to the KV cache, 2.82 GiB kept for transient activations (2.27 GiB allocated at peak, 2.82 GiB of torch reservation growth); 1684 KV cache blocks (3.08 GiB) fit within the requested 22.62 GiB. Torch may reserve up to 19.18 GiB.
 INFO 12-17 15:00:22 [kv_cache_utils.py:1200] GPU KV cache size: 318,045 tokens, Maximum concurrency for 262,144 tokens per request: 1.21x
+==== phase3_fast.log
+(Worker pid=3076421) INFO 12-17 15:53:49 [cuda_communicator.py:408] Using ['NVLINK_PHB', 'PYNCCL'] all-reduce backends (in dispatch order) for group 'tp:0' out of potential backends: ['NVLINK_PHB', 'FLASHINFER_PCIE_IPC', 'FLASHINFER', 'NCCL_SYMM_MEM', 'QUICK_REDUCE', 'AITER_CUSTOM', 'CUSTOM', 'SYMM_MEM', 'PYNCCL'].
+(Worker pid=3076421) INFO 12-17 15:53:49 [cuda_communicator.py:408] Using ['PYNCCL'] all-reduce backends (in dispatch order) for group 'ep:0' out of potential backends: ['NVLINK_PHB', 'FLASHINFER_PCIE_IPC', 'FLASHINFER', 'NCCL_SYMM_MEM', 'QUICK_REDUCE', 'AITER_CUSTOM', 'CUSTOM', 'SYMM_MEM', 'PYNCCL'].
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:42 [utils.py:486] Backends selected for MistralLarge5ForConditionalGeneration ($MODEL_DIR):
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:42 [utils.py:486]   attention |    32 | GDN_ATTN                                 | language_model.model.layers.[0-39 (32)].self_attn
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:42 [utils.py:486]   attention |     8 | DEEPSEEK_V32_INDEXER                     | language_model.model.layers.[3-36 (8)].self_attn.indexer.k_cache
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:42 [utils.py:486]   attention |     8 | MISTRAL_SPARSE_MQA [kv_cache=fp8_ds_mla] | language_model.model.layers.[3-36 (8)].self_attn.attn
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:42 [utils.py:486]   attention |    30 | FLASH_ATTN                               | vision_encoder.transformer.layers.[0-29].attention.attn
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:42 [utils.py:486]   linear    |   204 | unquantized [w=bfloat16]                 | language_model.model.embed_tokens, language_model.model.layers.[0-39 (32)].self_attn.{w_decay_beta,conv1d}, language_model.model.layers.[3-36 (8)].self_attn.indexer.{wq_b,wk_weights_proj}, vision_encoder.transformer.layers.[0-29].attention.{qkv_proj,o_proj}, vision_encoder.transformer.layers.[0-29].feed_forward.{gate_up_proj,down_proj}, patch_merger.merging_layer, vision_language_adapter.{w_in,w_out}
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:42 [utils.py:486]   linear    |   201 | OnlineInt8MarlinLinearMethod             | language_model.model.layers.[0-1, 38-39].mlp.{w1,w2}, language_model.model.layers.[0-39 (32)].self_attn.wqkv_gate, language_model.model.layers.[0-39].self_attn.o_proj, language_model.model.layers.[3-37 (28)].mlp.{routed_expert_down_proj,routed_expert_up_proj}, language_model.model.layers.[3-37 (28)].mlp.shared_experts.{w1,w2}, language_model.model.layers.[3-36 (8)].self_attn.qkv_proj, language_model.lm_head
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:42 [utils.py:486]   linear    |    28 | unquantized [w=float32]                  | language_model.model.layers.[3-37 (28)].mlp.gate
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:42 [utils.py:486]   moe       |    28 | MarlinExperts [w=mxfp4, a=none]          | language_model.model.layers.[3-37 (28)].mlp.experts.routed_experts
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:52 [utils.py:486] Backends selected for MistralLarge5MTP ($MODEL_DIR):
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:52 [utils.py:486]   attention |     1 | DEEPSEEK_V32_INDEXER                     | model.layers.[40].self_attn.indexer.k_cache
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:52 [utils.py:486]   attention |     1 | MISTRAL_SPARSE_MQA [kv_cache=fp8_ds_mla] | model.layers.[40].self_attn.attn
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:52 [utils.py:486]   linear    |     8 | OnlineInt8MarlinLinearMethod             | model.eagle_linear, model.layers.[40].self_attn.{qkv_proj,o_proj}, model.layers.[40].mlp.{routed_expert_down_proj,routed_expert_up_proj}, model.layers.[40].mlp.shared_experts.{w1,w2}, lm_head
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:52 [utils.py:486]   linear    |     3 | unquantized [w=bfloat16]                 | model.layers.[40].self_attn.indexer.{wq_b,wk_weights_proj}, model.embed_tokens
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:52 [utils.py:486]   linear    |     1 | unquantized [w=float32]                  | model.layers.[40].mlp.gate
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:52 [utils.py:486]   moe       |     1 | MarlinExperts [w=mxfp4, a=none]          | model.layers.[40].mlp.experts.routed_experts
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:52 [model_runner.py:472] Model loading took 14.64 GiB memory and 123.199795 seconds
+(Worker_TP0 pid=3076421) INFO 12-17 15:55:59 [gpu_worker.py:901] Available KV cache memory: 8.08 GiB
+(Worker_TP0 pid=3076421) INFO 12-17 15:56:00 [indexer.py:1119] DSA indexer decode path: use_flattening=True supports_varlen=False (next_n=4, use_fp4_cache=False)
+(Worker_TP0 pid=3076421) INFO 12-17 15:56:01 [indexer_topk.py:542] Sparse indexer decode top-k backend: persistent
+(Worker_TP0 pid=3076421) INFO 12-17 15:56:12 [model_runner.py:1295] Graph capturing finished in 7 secs, took 0.54 GiB
+(Worker_TP0 pid=3076421) INFO 12-17 15:56:14 [extensible_kv_cache.py:742] Memory after warmup: 7.38 GiB free, 0.01 GiB committed to the KV cache, 0.83 GiB kept for transient activations (0.43 GiB allocated at peak, 0.83 GiB of torch reservation growth); 2615 KV cache blocks (5.56 GiB) fit within the requested 23.32 GiB. Torch may reserve up to 16.46 GiB.
+(EngineCore pid=3076106) INFO 12-17 15:56:14 [kv_cache_utils.py:1200] GPU KV cache size: 969,895 tokens, Maximum concurrency for 262,144 tokens per request: 3.70x

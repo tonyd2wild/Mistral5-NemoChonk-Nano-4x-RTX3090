@@ -1,0 +1,4 @@
+prompt    8200 tok  cold prefill    2.78 s  =    2955 tok/s  (run 1)
+prompt    8177 tok  cold prefill    2.76 s  =    2966 tok/s  (run 2)
+prompt   32631 tok  cold prefill    9.73 s  =    3353 tok/s  (run 1)
+prompt   32666 tok  cold prefill    9.71 s  =    3363 tok/s  (run 2)

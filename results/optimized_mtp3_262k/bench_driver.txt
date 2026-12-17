@@ -1,0 +1,8 @@
+== optimized_mtp3_262k mtp 15:57:25
+[3090-mtp/off/c1] done: auto 0.812, ttft med 0.48s, decode med 205.4 tok/s -> results/categories_3090-mtp_off_c1_c1t0.json
+MTP accepted 4018 / drafted 8520 = 0.472, mean acceptance length 2.41
+[3090-mtp/off/c4] done: auto 0.925, ttft med 1.6s, decode med 143.5 tok/s, mixed agg med 189.2 tok/s -> results/categories_3090-mtp_off_c4_c4t0.json
+MTP accepted 1991 / drafted 4590 = 0.434, mean acceptance length 2.30
+[3090-mtp/off/c1] done: auto 0.863, ttft med 0.46s, decode med 207.7 tok/s -> results/categories_3090-mtp_off_c1_c1t03.json
+MTP accepted 2748 / drafted 5658 = 0.486, mean acceptance length 2.46
+== done 15:58:51

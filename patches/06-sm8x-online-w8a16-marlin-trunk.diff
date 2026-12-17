@@ -1,0 +1,264 @@
+diff --git a/vllm/config/model.py b/vllm/config/model.py
+index 709c777..05e1018 100644
+--- a/vllm/config/model.py
++++ b/vllm/config/model.py
+@@ -1521,6 +1521,7 @@ class ModelConfig:
+                 "moe_wna16",
+                 "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts",
+                 "mistral_bf16_mxfp4_mxfp8_routed_experts",
++                "mistral_w8a16_mxfp4_routed_experts",
+                 "modelopt",
+                 "modelopt_fp4",
+                 "modelopt_mxfp8",
+diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
+index 4be952a..84d4bae 100644
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -149,6 +149,11 @@ class LogitsProcessor(PluggableLayer):
+                 lm_head, hidden_states, bias=embedding_bias
+             )
+ 
++        if getattr(lm_head.quant_method, "is_quantized_head", False):
++            return lm_head.quant_method.apply(
++                lm_head, hidden_states, bias=embedding_bias
++            ).to(self.head_dtype)
++
+         # A quant config that excludes lm_head hands out UnquantizedLinearMethod
+         # rather than UnquantizedEmbeddingMethod, so accept both: either way the
+         # weight is plain and `lm_head.weight` can be cast directly.
+diff --git a/vllm/model_executor/layers/quantization/__init__.py b/vllm/model_executor/layers/quantization/__init__.py
+index 058e8a3..9886bc5 100644
+--- a/vllm/model_executor/layers/quantization/__init__.py
++++ b/vllm/model_executor/layers/quantization/__init__.py
+@@ -40,6 +40,7 @@ QuantizationMethods = Literal[
+     "inkling2",
+     "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts",
+     "mistral_bf16_mxfp4_mxfp8_routed_experts",
++    "mistral_w8a16_mxfp4_routed_experts",
+     "online",
+     # Below are online quant shorthand names (see vllm.config.quantization).
+     # Listed here as strings to avoid a circular import; kept in sync with
+@@ -141,8 +142,10 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
+     from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
+         ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
+         ML5_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
++        ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION,
+         MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
+         MistralModelOptMxfp4Mxfp8RoutedExpertsConfig,
++        MistralW8A16Mxfp4RoutedExpertsConfig,
+     )
+ 
+     from .auto_awq import AutoAWQConfig
+@@ -199,6 +202,9 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
+         ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION: (
+             MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
+         ),
++        ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION: (
++            MistralW8A16Mxfp4RoutedExpertsConfig
++        ),
+         "humming": HummingConfig,
+         "online": OnlineQuantizationConfig,
+         # MiniMax-style checkpoints tag `quant_method: "mxfp8"`; load with the
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/fp8_scales.py b/vllm/models/mistral/mistral_large5/nvidia/fp8_scales.py
+index 8b1ac66..97c8f31 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/fp8_scales.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/fp8_scales.py
+@@ -17,6 +17,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
+ from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+ from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
+     ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
++    ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION,
+     MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
+ )
+ from vllm.transformers_utils.runai_utils import list_safetensors
+@@ -56,7 +57,7 @@ def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
+     quant_config = vllm_config.quant_config
+     if (
+         isinstance(quant_config, MistralBf16Mxfp4Mxfp8RoutedExpertsConfig)
+-        or model_config.quantization == ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION
++        or model_config.quantization in (ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION, ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION)
+     ):
+         return
+     has_built_mxfp8 = isinstance(quant_config, ModelOptMxFp8Config)
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py b/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py
+index 6d7c251..33e25d0 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py
+@@ -53,6 +53,9 @@ ML5_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION = (
+ ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION = (
+     "mistral_bf16_mxfp4_mxfp8_routed_experts"
+ )
++ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION = (
++    "mistral_w8a16_mxfp4_routed_experts"
++)
+ PACKED_MXFP4_ROUTED_EXPERTS = "packed_mxfp4_routed_experts"
+ 
+ 
+@@ -574,3 +577,167 @@ class MistralBf16Mxfp4Mxfp8RoutedExpertsConfig(
+         if isinstance(layer, LinearBase | ParallelLMHead):
+             return UnquantizedLinearMethod()
+         return super().get_quant_method(layer, prefix)
++
++
++class OnlineInt8MarlinLinearMethod(UnquantizedLinearMethod):
++    """Load BF16 weights normally, then quantize online to Marlin W8A16 INT8."""
++
++    def __init__(self, group_size: int = -1) -> None:
++        super().__init__()
++        self.group_size = group_size
++        self._enabled = False
++        self.is_quantized_head = False
++        self._input_size_per_partition = 0
++        self._output_size_per_partition = 0
++        self._marlin_zp: torch.Tensor | None = None
++
++    def create_weights(
++        self,
++        layer: torch.nn.Module,
++        input_size_per_partition: int,
++        output_partition_sizes: list[int],
++        input_size: int,
++        output_size: int,
++        params_dtype: torch.dtype,
++        **extra_weight_attrs,
++    ):
++        super().create_weights(
++            layer,
++            input_size_per_partition,
++            output_partition_sizes,
++            input_size,
++            output_size,
++            params_dtype,
++            **extra_weight_attrs,
++        )
++        out_part = sum(output_partition_sizes)
++        self._input_size_per_partition = input_size_per_partition
++        self._output_size_per_partition = out_part
++        self._enabled = (
++            params_dtype in (torch.bfloat16, torch.float16)
++            and input_size_per_partition >= 128
++            and out_part >= 64
++            and input_size_per_partition % 128 == 0
++            and out_part % 64 == 0
++            and (
++                self.group_size == -1
++                or (
++                    input_size_per_partition % self.group_size == 0
++                    and self.group_size >= 32
++                )
++            )
++        )
++        self.is_quantized_head = self._enabled
++
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        if getattr(layer, "_already_called_process_weights_after_loading", False):
++            return
++        if not self._enabled:
++            super().process_weights_after_loading(layer)
++            layer._already_called_process_weights_after_loading = True
++            return
++
++        from vllm import _custom_ops as ops
++        from vllm.model_executor.layers.quantization.online.int8 import (
++            quantize_int8_to_mp_layout,
++        )
++        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
++            marlin_make_empty,
++            marlin_pad_dim,
++            marlin_pad_qweight,
++            marlin_pad_scales,
++            marlin_padded_nk,
++            marlin_permute_bias,
++            marlin_permute_scales,
++        )
++        from vllm.model_executor.utils import register_or_replace_parameter, replace_parameter
++        from vllm.scalar_type import scalar_types
++
++        weight = layer.weight.data
++        n, k = weight.shape
++        device = weight.device
++        packed, scales, _ = quantize_int8_to_mp_layout(weight, self.group_size)
++        packed_kn = packed.t().contiguous()
++        scales_kn = scales.t().contiguous()
++        padded_n, padded_k = marlin_padded_nk(n, k, self.group_size)
++        qweight = ops.gptq_marlin_repack(
++            marlin_pad_qweight(packed_kn, n, k, padded_n, padded_k),
++            size_k=padded_k,
++            size_n=padded_n,
++            num_bits=8,
++        )
++        w_scales = marlin_permute_scales(
++            marlin_pad_scales(scales_kn, n, k, padded_n, padded_k, self.group_size),
++            size_k=padded_k,
++            size_n=padded_n,
++            group_size=self.group_size,
++        )
++        # Replace the Parameter object itself so the larger BF16 storage is freed
++        # (replace_parameter intentionally retains oversized storage for reload).
++        del layer.weight
++        layer.register_parameter(
++            "weight", torch.nn.Parameter(qweight, requires_grad=False)
++        )
++        register_or_replace_parameter(
++            layer,
++            "weight_scale",
++            torch.nn.Parameter(w_scales, requires_grad=False),
++        )
++        self._marlin_zp = marlin_make_empty(device)
++        if hasattr(layer, "bias") and layer.bias is not None:
++            replace_parameter(
++                layer,
++                "bias",
++                marlin_permute_bias(marlin_pad_dim(layer.bias.data, n, padded_n)),
++            )
++        layer._already_called_process_weights_after_loading = True
++
++    def apply(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        if not self._enabled:
++            return super().apply(layer, x, bias)
++
++        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
++            apply_gptq_marlin_linear,
++        )
++        from vllm.scalar_type import scalar_types
++
++        return apply_gptq_marlin_linear(
++            input=x,
++            weight=layer.weight,
++            weight_scale=layer.weight_scale,
++            weight_zp=self._marlin_zp,
++            workspace=None,
++            wtype=scalar_types.uint8b128,
++            output_size_per_partition=self._output_size_per_partition,
++            input_size_per_partition=self._input_size_per_partition,
++            bias=bias,
++        )
++
++
++class MistralW8A16Mxfp4RoutedExpertsConfig(
++    MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
++):
++    """MXFP4 routed experts + online W8A16 Marlin INT8 trunk and lm_head."""
++
++    _SKIP_SUBSTRINGS = ("w_decay_beta", "conv1d", "indexer")
++
++    @classmethod
++    def get_name(cls) -> str:  # type: ignore[override]
++        return ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION
++
++    def get_quant_method(
++        self, layer: torch.nn.Module, prefix: str
++    ) -> QuantizeMethodBase | None:
++        if isinstance(layer, LinearBase | ParallelLMHead):
++            if (
++                any(s in prefix for s in self._SKIP_SUBSTRINGS)
++                or prefix.endswith(".gate")
++            ):
++                return UnquantizedLinearMethod()
++            return OnlineInt8MarlinLinearMethod(group_size=-1)
++        return super().get_quant_method(layer, prefix)

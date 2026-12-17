@@ -1,0 +1,3 @@
+temp 0.0: 1000 tok in 6.63s wall = 150.9 tok/s (incl TTFT), finish=length
+temp 0.3: 1000 tok in 7.70s wall = 129.8 tok/s (incl TTFT), finish=length
+temp 1.0: 1000 tok in 7.02s wall = 142.5 tok/s (incl TTFT), finish=length
