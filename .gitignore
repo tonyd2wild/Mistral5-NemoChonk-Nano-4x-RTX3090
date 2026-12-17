@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# per-prompt JSON written by eval/bench_categories_mistral.py (contains full model outputs)
+results/categories_*.json
+# documents for the summary prompts are not shipped (see README, section 7)
+bench-docs/

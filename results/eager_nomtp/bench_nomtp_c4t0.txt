@@ -1,0 +1,29 @@
+  [3090-nomtp/off/c4] json2    json       score=1.00  ttft  1.68s  decode  14.0 tok/s    85 tok  stop
+  [3090-nomtp/off/c4] fmt2     format     score=1.00  ttft  1.40s  decode  13.9 tok/s   176 tok  stop
+  [3090-nomtp/off/c4] code1    coding     score=1.00  ttft  1.77s  decode  13.7 tok/s   272 tok  stop
+  [3090-nomtp/off/c4] story1   narrative  score=0.80  ttft  1.94s  decode  13.9 tok/s   600 tok  length  fails: words 111 in 150-250
+    batch 1: agg 25.2 tok/s, wall 45.0s
+  [3090-nomtp/off/c4] reason1  reasoning  score=1.00  ttft  1.82s  decode  14.0 tok/s   142 tok  stop
+  [3090-nomtp/off/c4] html1    html       score=1.00  ttft  1.56s  decode  14.0 tok/s   236 tok  stop
+  [3090-nomtp/off/c4] code2    coding     score=1.00  ttft  1.31s  decode  13.9 tok/s   324 tok  stop
+  [3090-nomtp/off/c4] story2   narrative  score=0.00  ttft  1.64s  decode  14.0 tok/s   600 tok  length  fails: words 0 in 120-200; has fox; has Moral:
+    batch 2: agg 29.3 tok/s, wall 44.5s
+  [3090-nomtp/off/c4] reason2  reasoning  score=1.00  ttft  1.68s  decode  14.0 tok/s    71 tok  stop
+  [3090-nomtp/off/c4] sum1     summary    score=1.00  ttft  1.62s  decode  13.9 tok/s   157 tok  stop
+  [3090-nomtp/off/c4] html2    html       score=1.00  ttft  1.35s  decode  13.9 tok/s   178 tok  stop
+  [3090-nomtp/off/c4] prose1   prose      score=0.00  ttft  1.93s  decode  14.0 tok/s   600 tok  length  fails: words 11 in 120-180
+    batch 3: agg 22.5 tok/s, wall 44.8s
+  [3090-nomtp/off/c4] fmt1     format     score=1.00  ttft  1.68s  decode  13.8 tok/s    56 tok  stop
+  [3090-nomtp/off/c4] json1    json       score=1.00  ttft  1.33s  decode  13.8 tok/s   110 tok  stop
+  [3090-nomtp/off/c4] sum2     summary    score=1.00  ttft  1.60s  decode  13.8 tok/s   148 tok  stop
+  [3090-nomtp/off/c4] prose2   prose      score=1.00  ttft  1.86s  decode  13.9 tok/s   512 tok  stop
+    batch 4: agg 21.3 tok/s, wall 38.7s
+[3090-nomtp/off/c4] done: auto 0.863, ttft med 1.66s, decode med 13.9 tok/s, mixed agg med 23.9 tok/s -> results/categories_3090-nomtp_off_c4_c4t0.json
+    coding     auto=1.0  ttft=1.54s  decode=13.8  tokens=298
+    json       auto=1.0  ttft=1.5s  decode=13.9  tokens=97
+    narrative  auto=0.4  ttft=1.79s  decode=13.9  tokens=600
+    format     auto=1.0  ttft=1.54s  decode=13.9  tokens=116
+    html       auto=1.0  ttft=1.46s  decode=13.9  tokens=207
+    reasoning  auto=1.0  ttft=1.75s  decode=14.0  tokens=106
+    summary    auto=1.0  ttft=1.61s  decode=13.9  tokens=152
+    prose      auto=0.5  ttft=1.9s  decode=13.9  tokens=556

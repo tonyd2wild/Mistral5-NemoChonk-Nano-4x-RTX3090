@@ -1,0 +1,25 @@
+  [3090-nomtp/off/c1] code1    coding     score=1.00  ttft  0.58s  decode  14.7 tok/s   273 tok  stop
+  [3090-nomtp/off/c1] code2    coding     score=1.00  ttft  0.55s  decode  14.3 tok/s   324 tok  stop
+  [3090-nomtp/off/c1] reason1  reasoning  score=1.00  ttft  0.57s  decode  14.5 tok/s   141 tok  stop
+  [3090-nomtp/off/c1] reason2  reasoning  score=1.00  ttft  0.58s  decode  14.6 tok/s    71 tok  stop
+  [3090-nomtp/off/c1] json1    json       score=1.00  ttft  0.58s  decode  14.5 tok/s   110 tok  stop
+  [3090-nomtp/off/c1] json2    json       score=1.00  ttft  0.59s  decode  14.5 tok/s    85 tok  stop
+  [3090-nomtp/off/c1] html1    html       score=1.00  ttft  0.57s  decode  14.2 tok/s   236 tok  stop
+  [3090-nomtp/off/c1] html2    html       score=1.00  ttft  0.58s  decode  14.3 tok/s   249 tok  stop
+  [3090-nomtp/off/c1] prose1   prose      score=0.00  ttft  0.59s  decode  14.0 tok/s   600 tok  length  fails: words 0 in 120-180
+  [3090-nomtp/off/c1] prose2   prose      score=1.00  ttft  0.59s  decode  13.9 tok/s   511 tok  stop
+  [3090-nomtp/off/c1] story1   narrative  score=0.00  ttft  0.60s  decode  13.9 tok/s   600 tok  length  fails: words 0 in 150-250; has lantern; has ledger; has thunder; dialogue>=2
+  [3090-nomtp/off/c1] story2   narrative  score=0.00  ttft  0.59s  decode  14.1 tok/s   600 tok  length  fails: words 0 in 120-200; has fox; has Moral:
+  [3090-nomtp/off/c1] sum1     summary    score=1.00  ttft  0.59s  decode  14.1 tok/s   156 tok  stop
+  [3090-nomtp/off/c1] sum2     summary    score=1.00  ttft  0.58s  decode  14.1 tok/s   149 tok  stop
+  [3090-nomtp/off/c1] fmt1     format     score=1.00  ttft  0.58s  decode  14.5 tok/s    56 tok  stop
+  [3090-nomtp/off/c1] fmt2     format     score=1.00  ttft  0.58s  decode  14.1 tok/s   205 tok  stop
+[3090-nomtp/off/c1] done: auto 0.812, ttft med 0.58s, decode med 14.2 tok/s -> results/categories_3090-nomtp_off_c1_c1t0.json
+    coding     auto=1.0  ttft=0.56s  decode=14.5  tokens=298
+    reasoning  auto=1.0  ttft=0.57s  decode=14.6  tokens=106
+    json       auto=1.0  ttft=0.58s  decode=14.5  tokens=97
+    html       auto=1.0  ttft=0.57s  decode=14.2  tokens=242
+    prose      auto=0.5  ttft=0.59s  decode=13.9  tokens=555
+    narrative  auto=0.0  ttft=0.59s  decode=14.0  tokens=600
+    summary    auto=1.0  ttft=0.58s  decode=14.1  tokens=152
+    format     auto=1.0  ttft=0.58s  decode=14.3  tokens=130

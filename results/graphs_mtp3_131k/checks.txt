@@ -1,0 +1,19 @@
+[PASS] chat_math: 3.1s, 108 tok, content='25'
+[PASS] chat_code: 5.6s, 290 tok, content='def fib(n):\n    if n < 0:\n        raise ValueError("n must be non-negative")\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a'
+[PASS] chat_plain: 1.5s, 46 tok, content='Canberra'
+[PASS] tool_auto_weather: 2.7s [('get_weather', '{"city": "Paris", "unit": "celsius"}')]
+[PASS] tool_auto_calc: 1.9s [('calculate', '{"expression": "123456 * 789"}')]
+[PASS] tool_forced_function: 13.5s [('get_weather', '{"city": "Tokyo", "unit": "celsius"}')]
+[PASS] tool_required: 1.6s [('web_search', '{"query": "NVIDIA DGX Spark latest recent news DGX Spark 2025 announcements reviews availability price", "max_results": 10}')]
+[PASS] tool_parallel_two_cities: 1.0s [('get_weather', '{"city": "Paris", "unit": "celsius"}'), ('get_weather', '{"city": "Tokyo", "unit": "celsius"}')]
+[PASS] tool_auto_none_needed: 0.9s content='Bonjour ! 👋' calls=[]
+[PASS] tool_choice_none: 0.9s calls=[] content="I'll check the current weather in Paris."
+[PASS] tool_result_followup: 1.4s content='Right now in Paris, it’s **7°C** with **light rain**. ☔'
+[PASS] tool_streaming: 0.9s name=get_weather args='{"city": "Berlin", "unit": "fahrenheit"}'
+[PASS] reasoning_none: HTTP 400: {"error":{"message":"reasoning_effort should be one of ['low', 'high', 'max'].","type":"BadRequestError","param":null,"code":400}}
+[PASS] reasoning_low: 0.7s reasoning_tokens=37 reasoning_chars=137 content='The ball costs **5 cents**.'
+[PASS] reasoning_high: 1.3s reasoning_tokens=98 reasoning_chars=329 content='The ball costs **5 cents**. (The bat costs $1.05, totaling $1.10.)'
+[PASS] reasoning_max: 1.8s reasoning_tokens=169 reasoning_chars=625 content='The ball costs **5 cents**. (The bat costs 105 cents.)'
+[PASS] vision: 1.8s content='The image shows a white background with two large shapes: a **red circle** on the left and a **blue square** on the right. Above the square, bold black text reads **“NEMO 42.”**'
+
+17/17 passed

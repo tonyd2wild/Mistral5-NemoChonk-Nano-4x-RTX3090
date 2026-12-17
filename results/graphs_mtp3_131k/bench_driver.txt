@@ -1,0 +1,8 @@
+== p2 mtp 14:50:11
+[3090-mtp/off/c1] done: auto 0.812, ttft med 0.45s, decode med 162.2 tok/s -> results/categories_3090-mtp_off_c1_c1t0.json
+MTP accepted 2336 / drafted 5154 = 0.453, mean acceptance length 2.36
+[3090-mtp/off/c4] done: auto 0.812, ttft med 1.46s, decode med 108.0 tok/s, mixed agg med 151.8 tok/s -> results/categories_3090-mtp_off_c4_c4t0.json
+MTP accepted 1713 / drafted 3939 = 0.435, mean acceptance length 2.30
+[3090-mtp/off/c1] done: auto 0.938, ttft med 0.48s, decode med 161.0 tok/s -> results/categories_3090-mtp_off_c1_c1t03.json
+MTP accepted 2772 / drafted 6012 = 0.461, mean acceptance length 2.38
+== done 14:51:54

@@ -1,0 +1,29 @@
+  [3090-nomtpgraph/off/c4] json2    json       score=1.00  ttft  1.62s  decode  79.9 tok/s    85 tok  stop
+  [3090-nomtpgraph/off/c4] fmt2     format     score=1.00  ttft  1.36s  decode  74.8 tok/s   198 tok  stop
+  [3090-nomtpgraph/off/c4] code1    coding     score=1.00  ttft  1.62s  decode  82.5 tok/s   271 tok  stop
+  [3090-nomtpgraph/off/c4] story1   narrative  score=1.00  ttft  1.76s  decode  93.3 tok/s   580 tok  stop
+    batch 1: agg 142.4 tok/s, wall 8.0s
+  [3090-nomtpgraph/off/c4] reason1  reasoning  score=1.00  ttft  1.77s  decode  75.8 tok/s   170 tok  stop
+  [3090-nomtpgraph/off/c4] html1    html       score=1.00  ttft  1.37s  decode  74.2 tok/s   236 tok  stop
+  [3090-nomtpgraph/off/c4] code2    coding     score=1.00  ttft  1.37s  decode  73.5 tok/s   254 tok  stop
+  [3090-nomtpgraph/off/c4] story2   narrative  score=0.00  ttft  1.64s  decode  92.5 tok/s   600 tok  length  fails: words 0 in 120-200; has fox; has Moral:
+    batch 2: agg 155.3 tok/s, wall 8.1s
+  [3090-nomtpgraph/off/c4] reason2  reasoning  score=1.00  ttft  1.58s  decode  85.5 tok/s    71 tok  stop
+  [3090-nomtpgraph/off/c4] sum1     summary    score=1.00  ttft  1.58s  decode  80.0 tok/s   157 tok  stop
+  [3090-nomtpgraph/off/c4] html2    html       score=1.00  ttft  1.31s  decode  78.4 tok/s   249 tok  stop
+  [3090-nomtpgraph/off/c4] prose1   prose      score=0.00  ttft  1.71s  decode  95.2 tok/s   600 tok  length  fails: words 0 in 120-180
+    batch 3: agg 134.6 tok/s, wall 8.0s
+  [3090-nomtpgraph/off/c4] fmt1     format     score=1.00  ttft  1.73s  decode  77.3 tok/s    56 tok  stop
+  [3090-nomtpgraph/off/c4] json1    json       score=1.00  ttft  1.59s  decode  82.8 tok/s   110 tok  stop
+  [3090-nomtpgraph/off/c4] sum2     summary    score=1.00  ttft  1.32s  decode  75.5 tok/s   148 tok  stop
+  [3090-nomtpgraph/off/c4] prose2   prose      score=1.00  ttft  1.59s  decode  98.6 tok/s   535 tok  stop
+    batch 4: agg 121.2 tok/s, wall 7.0s
+[3090-nomtpgraph/off/c4] done: auto 0.875, ttft med 1.59s, decode med 80.0 tok/s, mixed agg med 138.5 tok/s -> results/categories_3090-nomtpgraph_off_c4_c4t0.json
+    coding     auto=1.0  ttft=1.5s  decode=78.0  tokens=262
+    json       auto=1.0  ttft=1.6s  decode=81.3  tokens=97
+    narrative  auto=0.5  ttft=1.7s  decode=92.9  tokens=590
+    format     auto=1.0  ttft=1.54s  decode=76.0  tokens=127
+    html       auto=1.0  ttft=1.34s  decode=76.3  tokens=242
+    reasoning  auto=1.0  ttft=1.68s  decode=80.7  tokens=120
+    summary    auto=1.0  ttft=1.45s  decode=77.8  tokens=152
+    prose      auto=0.5  ttft=1.65s  decode=96.9  tokens=567

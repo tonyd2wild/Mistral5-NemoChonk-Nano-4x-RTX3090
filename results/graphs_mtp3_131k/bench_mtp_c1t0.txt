@@ -1,0 +1,26 @@
+  [3090-mtp/off/c1] code1    coding     score=1.00  ttft  0.50s  decode 163.8 tok/s   271 tok  stop
+  [3090-mtp/off/c1] code2    coding     score=1.00  ttft  0.43s  decode 160.7 tok/s   308 tok  stop
+  [3090-mtp/off/c1] reason1  reasoning  score=1.00  ttft  0.43s  decode 160.0 tok/s   169 tok  stop
+  [3090-mtp/off/c1] reason2  reasoning  score=1.00  ttft  0.44s  decode 159.2 tok/s    71 tok  stop
+  [3090-mtp/off/c1] json1    json       score=1.00  ttft  0.44s  decode 178.8 tok/s   110 tok  stop
+  [3090-mtp/off/c1] json2    json       score=1.00  ttft  0.44s  decode 165.1 tok/s    85 tok  stop
+  [3090-mtp/off/c1] html1    html       score=1.00  ttft  0.44s  decode 152.6 tok/s   236 tok  stop
+  [3090-mtp/off/c1] html2    html       score=1.00  ttft  0.45s  decode 176.9 tok/s   178 tok  stop
+  [3090-mtp/off/c1] prose1   prose      score=0.00  ttft  0.45s  decode 129.7 tok/s   600 tok  length  fails: words 0 in 120-180
+  [3090-mtp/off/c1] prose2   prose      score=1.00  ttft  0.45s  decode 143.8 tok/s   521 tok  stop
+  [3090-mtp/off/c1] story1   narrative  score=0.00  ttft  0.45s  decode 108.4 tok/s   600 tok  length  fails: words 0 in 150-250; has lantern; has ledger; has thunder; dialogue>=2
+  [3090-mtp/off/c1] story2   narrative  score=0.00  ttft  0.46s  decode 128.1 tok/s   600 tok  length  fails: words 0 in 120-200; has fox; has Moral:
+  [3090-mtp/off/c1] sum1     summary    score=1.00  ttft  0.47s  decode 166.5 tok/s   157 tok  stop
+  [3090-mtp/off/c1] sum2     summary    score=1.00  ttft  0.47s  decode 177.8 tok/s   149 tok  stop
+  [3090-mtp/off/c1] fmt1     format     score=1.00  ttft  0.46s  decode 189.9 tok/s    56 tok  stop
+  [3090-mtp/off/c1] fmt2     format     score=1.00  ttft  0.47s  decode 167.9 tok/s   156 tok  stop
+[3090-mtp/off/c1] done: auto 0.812, ttft med 0.45s, decode med 162.2 tok/s -> results/categories_3090-mtp_off_c1_c1t0.json
+    coding     auto=1.0  ttft=0.46s  decode=162.2  tokens=289
+    reasoning  auto=1.0  ttft=0.43s  decode=159.6  tokens=120
+    json       auto=1.0  ttft=0.44s  decode=171.9  tokens=97
+    html       auto=1.0  ttft=0.45s  decode=164.8  tokens=207
+    prose      auto=0.5  ttft=0.45s  decode=136.8  tokens=560
+    narrative  auto=0.0  ttft=0.46s  decode=118.2  tokens=600
+    summary    auto=1.0  ttft=0.47s  decode=172.2  tokens=153
+    format     auto=1.0  ttft=0.46s  decode=178.9  tokens=106
+MTP accepted 2336 / drafted 5154 = 0.453, mean acceptance length 2.36

@@ -1,0 +1,786 @@
+diff --git a/vllm/model_executor/layers/sparse_attn_indexer.py b/vllm/model_executor/layers/sparse_attn_indexer.py
+index 28d6f13..b3657a8 100644
+--- a/vllm/model_executor/layers/sparse_attn_indexer.py
++++ b/vllm/model_executor/layers/sparse_attn_indexer.py
+@@ -55,6 +55,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     get_and_maybe_dequant_weights,
+     get_fp8_min_max,
+ )
++from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
++    use_sm8x_bf16_indexer,
++)
+ from vllm.model_executor.utils import storage_view
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+@@ -643,6 +646,37 @@ def sparse_attn_indexer(
+     logits_dtype: torch.dtype = torch.float32,
+     dcp_direct_topk_max_rows: int = 0,
+ ) -> torch.Tensor:
++    # MISTRAL (SM8x port): CUDA GPUs without DeepGEMM run the BF16 indexer.
++    if use_sm8x_bf16_indexer():
++        from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
++            sm8x_bf16_sparse_attn_indexer,
++        )
++
++        assert q_scale is None and not use_fp4_cache, (
++            "The SM8x indexer has no FP4 cache"
++        )
++        assert dcp_world_size == 1 and not use_pcp, (
++            "The SM8x indexer supports no context parallelism"
++        )
++        assert candidate_blocks is None, (
++            "The SM8x indexer supports no candidate selection"
++        )
++        return sm8x_bf16_sparse_attn_indexer(
++            hidden_states,
++            _resolve_layer_name(k_cache_prefix),
++            kv_cache,
++            q_quant,
++            k,
++            weights,
++            topk_tokens,
++            max_model_len,
++            total_seq_lens,
++            topk_indices_buffer,
++            skip_k_cache_insert,
++            skip_topk_buffer_clear,
++            topk_backend,
++        )
++
+     # careful! this will be None in dummy run
+     forward_context = get_forward_context()
+     attn_metadata = forward_context.attn_metadata
+@@ -1459,13 +1493,16 @@ class SparseAttnIndexer(CustomOp):
+             )
+             if workspace is not None:
+                 self.dcp_direct_topk_max_rows = max_rows
+-        if current_platform.is_cuda() and not has_deep_gemm():
++        sm8x = use_sm8x_bf16_indexer()
++        if current_platform.is_cuda() and not has_deep_gemm() and not sm8x:
+             raise RuntimeError(
+                 "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
+                 "the current vLLM environment."
+             )
+ 
+-        if vllm_config.kernel_config.enable_jit_warmup:
++        # MISTRAL (SM8x port): the BF16 indexer neither packs FP8 queries nor
++        # has Triton FP8 E4M3 below SM89; nothing to warm up here.
++        if vllm_config.kernel_config.enable_jit_warmup and not sm8x:
+             from vllm.v1.attention.ops.common import (
+                 _PACK_SEQ_TRITON_KERNEL,
+                 _UNPACK_SEQ_TRITON_KERNEL,
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/indexer.py b/vllm/models/mistral/mistral_large5/nvidia/indexer.py
+index 716b516..1a30bab 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/indexer.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/indexer.py
+@@ -23,6 +23,9 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+ )
+ from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
+ from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
++from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
++    use_sm8x_bf16_indexer,
++)
+ from vllm.models.kimi_k3.common.dsa_cache import (
+     KimiK3IndexerBackend,
+     SelfAddressedMLASpec,
+@@ -71,6 +74,10 @@ def _max_prefill_buffer_size(
+     assert factor is not None, "sparse_mla_prefill_workspace_factor must be set"
+     hf_text_config = vllm_config.model_config.hf_text_config
+     if getattr(hf_text_config, "kv_lora_rank", None) is None:
++        if use_sm8x_bf16_indexer():
++            # MISTRAL (SM8x port): the same row budget as the builder's
++            # `get_max_prefill_buffer_size` on SM8x.
++            return max_model_len * factor
+         return max_model_len * (576 * 2 // 132) * factor
+     latent_bytes = (hf_text_config.kv_lora_rank + hf_text_config.qk_rope_head_dim) * 2
+     entry_bytes = cache_head_dim * cache_dtype.itemsize
+@@ -456,10 +463,19 @@ direct_register_custom_op(
+ )
+ 
+ 
++def ml5_fp8_indexer(config: PreTrainedConfig) -> bool:
++    """Whether the indexer runs FP8 (as trained) or BF16. CUDA GPUs without
++    DeepGEMM (SM8x: no FP8 MQA-logits kernels, and Triton has no FP8 E4M3
++    below SM89) run the BF16 indexer of `sparse_attn_indexer_sm8x`."""
++    if use_sm8x_bf16_indexer():
++        return False
++    return bool(getattr(config, "dsa_fp8_indexer", True))
++
++
+ def indexer_cache_row(config: PreTrainedConfig) -> tuple[int, torch.dtype]:
+     """Elements per token of the indexer key cache and their dtype."""
+     head_dim = config.index_head_dim
+-    if getattr(config, "dsa_fp8_indexer", True):
++    if ml5_fp8_indexer(config):
+         return head_dim + head_dim // 128 * 4, torch.uint8
+     return head_dim, torch.bfloat16
+ 
+@@ -585,7 +601,7 @@ class MistralLarge5Indexer(nn.Module):
+         self.n_heads = config.index_n_heads
+         self.head_dim = config.index_head_dim
+         self.topk_tokens = config.index_topk
+-        self.is_fp8 = getattr(config, "dsa_fp8_indexer", True)
++        self.is_fp8 = ml5_fp8_indexer(config)
+         self.n_heads_padded = (
+             _padded_indexer_num_heads(self.n_heads) if self.is_fp8 else self.n_heads
+         )
+diff --git a/vllm/v1/attention/backends/mla/indexer.py b/vllm/v1/attention/backends/mla/indexer.py
+index 3c1a40d..52bd551 100644
+--- a/vllm/v1/attention/backends/mla/indexer.py
++++ b/vllm/v1/attention/backends/mla/indexer.py
+@@ -916,6 +916,15 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
+     # size while still fitting within the flashmla_sparse workspace.
+     # For DeepSeek-V3.2, the max_model_len is 163840.
+     #   40 * 163840 * 132 = 865075200 bytes = 825 MB
++    from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
++        use_sm8x_bf16_indexer,
++    )
++
++    if use_sm8x_bf16_indexer():
++        # MISTRAL (SM8x port): the BF16 indexer gathers 256-byte rows and
++        # shares no FlashMLA sparse workspace, so budget factor * max_model_len
++        # rows (128 MiB at 262144 x 2) rather than ~8x that.
++        return max_model_len * factor
+     return max_model_len * (576 * 2 // 132) * factor
+ 
+ 
+@@ -966,11 +975,26 @@ def _supports_deepseek_v4_flattened_device_query_lens(vllm_config: VllmConfig) -
+     )
+ 
+ 
++def _plans_deep_gemm_schedule() -> bool:
++    """Whether decode metadata carries DeepGEMM's paged-logits schedule. A
++    vLLM install bundles DeepGEMM, so it imports on GPUs it has no kernels for
++    (SM8x), whose BF16 indexer needs no schedule."""
++    return (
++        current_platform.is_cuda()
++        and has_deep_gemm()
++        and current_platform.support_deep_gemm()
++    )
++
++
+ def _supports_native_decode(next_n: int) -> bool:
+     """Whether decode can pass `next_n` Q rows per request to the kernel
+     instead of flattening to one single-token row per query, which re-reads
+     the KV tile once per row.
+     """
++    if current_platform.is_cuda() and not current_platform.support_deep_gemm():
++        # MISTRAL (SM8x port): the BF16 indexer's paged logits kernel scores
++        # one row per query token, so MTP decode is flattened.
++        return next_n == 1
+     if not (current_platform.is_cuda() and has_deep_gemm()):
+         return next_n in (1, 2)
+     if current_platform.is_device_capability_family(100):
+@@ -1902,7 +1926,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+ 
+             # DeepGEMM is required for the paged MQA logits on CUDA devices
+             schedule_metadata = self.scheduler_metadata_buffer
+-            if current_platform.is_cuda() and has_deep_gemm():
++            if _plans_deep_gemm_schedule():
+                 metadata = get_paged_mqa_logits_metadata(
+                     seq_lens,
+                     self.kv_cache_spec.num_states,
+@@ -1985,7 +2009,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+             decode.seq_lens.view(-1).copy_(metadata.seq_lens)
+         decode.decode_lens.fill_(1)
+ 
+-        if current_platform.is_cuda() and has_deep_gemm():
++        if _plans_deep_gemm_schedule():
+             # One slot per SM: drafts decode one token, so no KV multicast.
+             schedule_metadata = get_paged_mqa_logits_metadata(
+                 decode.seq_lens,
+diff --git a/vllm/model_executor/layers/sparse_attn_indexer_sm8x.py b/vllm/model_executor/layers/sparse_attn_indexer_sm8x.py
+new file mode 100644
+index 0000000..a2043f5
+--- /dev/null
++++ b/vllm/model_executor/layers/sparse_attn_indexer_sm8x.py
+@@ -0,0 +1,589 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""BF16 DSA indexer for CUDA GPUs without DeepGEMM (SM8x: Ampere, Ada).
++
++The stock `sparse_attn_indexer` op scores keys with DeepGEMM's FP8/FP4
++MQA-logits kernels, which exist only for SM90+. This module is the op's
++BF16 subset for the other CUDA GPUs, built from Triton kernels and vLLM's
++generic top-k kernels (`top_k_per_row_prefill`, `persistent_topk`):
++
++* the BF16 index keys are written to the paged index K cache at the
++  layer's slot mapping;
++* prefill tokens are scored chunk by chunk over keys gathered from the cache
++  (one dense logits kernel over the chunk's gathered keys, masked to each
++  token's `[ks, ke)` causal range), then `top_k_per_row_prefill` keeps the
++  best `topk` positions relative to the request start;
++* decode tokens are scored one row each straight from the cache pages (a
++  paged logits kernel), then the decode top-k backend selects per row.
++
++The score of key `s` for token `t` is the DSA lightning-indexer score
++`sum_h w[t, h] * relu(q[t, h] . k[s])`, accumulated in FP32. The output is
++the same as the stock op's: request-relative key positions in
++`topk_indices_buffer`, -1 filled.
++
++No decode or prefill context parallelism, no candidate selection (DeepSeek
++V4.1) and no FP8/FP4 caches.
++"""
++
++import functools
++
++import torch
++
++import vllm.envs as envs
++from vllm.config import get_current_vllm_config_or_none
++from vllm.forward_context import get_forward_context
++from vllm.logger import init_logger
++from vllm.platforms import current_platform
++from vllm.triton_utils import tl, triton
++from vllm.utils.math_utils import cdiv, round_up
++
++logger = init_logger(__name__)
++
++# Dense prefill logits tile: BLOCK_M query tokens x BLOCK_N keys.
++_PREFILL_BLOCK_M = 64
++_PREFILL_BLOCK_N = 64
++# Paged decode logits: keys per step; the heads are padded to the smallest
++# tl.dot M dimension.
++_DECODE_BLOCK_N = 64
++_DOT_MIN_M = 16
++# Keys copied per program by the prefill gather.
++_GATHER_BLOCK_T = 64
++# Decode programs per SM to aim for when splitting a row over programs.
++_DECODE_PROGRAMS_PER_SM = 4
++
++
++@functools.cache
++def use_sm8x_bf16_indexer() -> bool:
++    """Whether the DSA indexer runs this module's BF16 path: CUDA GPUs that
++    DeepGEMM does not support (its MQA-logits kernels are SM90+)."""
++    return current_platform.is_cuda() and not current_platform.support_deep_gemm()
++
++
++@triton.jit
++def _bf16_index_k_cache_write_kernel(
++    k_ptr,
++    k_stride,
++    slot_mapping_ptr,
++    cache_ptr,
++    cache_block_stride,
++    cache_entry_stride,
++    page_size,
++    D: tl.constexpr,
++):
++    token = tl.program_id(0)
++    slot = tl.load(slot_mapping_ptr + token).to(tl.int64)
++    if slot >= 0:
++        d = tl.arange(0, D)
++        x = tl.load(k_ptr + token.to(tl.int64) * k_stride + d)
++        page = slot // page_size
++        entry = slot % page_size
++        dst = cache_ptr + page * cache_block_stride + entry * cache_entry_stride + d
++        tl.store(dst, x)
++
++
++def bf16_index_k_cache_write(
++    k: torch.Tensor, kv_cache: torch.Tensor, slot_mapping: torch.Tensor
++) -> None:
++    """Write BF16 keys `k[t]` at `slot_mapping[t]` (negative: skipped) of the
++    paged `[num_pages, page_size, head_dim]` cache."""
++    num_tokens = slot_mapping.shape[0]
++    if num_tokens == 0:
++        return
++    assert k.dim() == 2 and k.stride(-1) == 1 and k.shape[0] >= num_tokens
++    assert kv_cache.dim() == 3 and kv_cache.stride(-1) == 1
++    assert kv_cache.shape[2] == k.shape[1] and kv_cache.dtype == k.dtype
++    _bf16_index_k_cache_write_kernel[(num_tokens,)](
++        k,
++        k.stride(0),
++        slot_mapping,
++        kv_cache,
++        kv_cache.stride(0),
++        kv_cache.stride(1),
++        kv_cache.shape[1],
++        D=k.shape[1],
++        num_warps=1,
++    )
++
++
++@triton.jit
++def _bf16_index_k_gather_kernel(
++    cache_ptr,
++    cache_block_stride,
++    cache_entry_stride,
++    page_size,
++    block_table_ptr,
++    block_table_stride,
++    cu_seq_lens_ptr,
++    out_ptr,
++    D: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++):
++    req = tl.program_id(0)
++    block = tl.program_id(1)
++    start = tl.load(cu_seq_lens_ptr + req)
++    end = tl.load(cu_seq_lens_ptr + req + 1)
++    pos = block * BLOCK_T + tl.arange(0, BLOCK_T)
++    mask = pos < end - start
++    page = tl.load(
++        block_table_ptr + req.to(tl.int64) * block_table_stride + pos // page_size,
++        mask=mask,
++        other=0,
++    ).to(tl.int64)
++    entry = (pos % page_size).to(tl.int64)
++    d = tl.arange(0, D)
++    src = (
++        cache_ptr
++        + page[:, None] * cache_block_stride
++        + entry[:, None] * cache_entry_stride
++        + d[None, :]
++    )
++    x = tl.load(src, mask=mask[:, None], other=0.0)
++    dst = out_ptr + (start + pos).to(tl.int64)[:, None] * D + d[None, :]
++    tl.store(dst, x, mask=mask[:, None])
++
++
++def bf16_index_k_gather(
++    kv_cache: torch.Tensor,
++    out: torch.Tensor,
++    block_table: torch.Tensor,
++    cu_seq_lens: torch.Tensor,
++    num_reqs: int,
++    max_seq_len: int,
++) -> None:
++    """Gather request `r`'s keys `[0, cu_seq_lens[r+1] - cu_seq_lens[r])` from
++    the paged cache into `out[cu_seq_lens[r]:cu_seq_lens[r+1]]`."""
++    if num_reqs == 0 or max_seq_len <= 0:
++        return
++    assert out.dim() == 2 and out.is_contiguous()
++    assert block_table.stride(-1) == 1
++    grid = (num_reqs, cdiv(max_seq_len, _GATHER_BLOCK_T))
++    _bf16_index_k_gather_kernel[grid](
++        kv_cache,
++        kv_cache.stride(0),
++        kv_cache.stride(1),
++        kv_cache.shape[1],
++        block_table,
++        block_table.stride(0),
++        cu_seq_lens,
++        out,
++        D=out.shape[1],
++        BLOCK_T=_GATHER_BLOCK_T,
++        num_warps=4,
++    )
++
++
++@triton.jit
++def _bf16_mqa_logits_kernel(
++    q_ptr,
++    q_stride_t,
++    q_stride_h,
++    w_ptr,
++    w_stride_t,
++    k_ptr,
++    ks_ptr,
++    ke_ptr,
++    out_ptr,
++    out_stride,
++    num_rows,
++    num_keys,
++    H: tl.constexpr,
++    D: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    pid_m = tl.program_id(0)
++    pid_n = tl.program_id(1)
++    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    row_mask = rows < num_rows
++    ks = tl.load(ks_ptr + rows, mask=row_mask, other=2147483647)
++    ke = tl.load(ke_ptr + rows, mask=row_mask, other=0)
++    n0 = pid_n * BLOCK_N
++    # Skip tiles outside every row's key range: the top-k reads [ks, ke) only.
++    if (n0 < tl.max(ke, axis=0)) & (n0 + BLOCK_N > tl.min(ks, axis=0)):
++        cols = n0 + tl.arange(0, BLOCK_N)
++        col_mask = cols < num_keys
++        d = tl.arange(0, D)
++        rows64 = rows.to(tl.int64)
++        k_t = tl.load(
++            k_ptr + cols.to(tl.int64)[None, :] * D + d[:, None],
++            mask=col_mask[None, :],
++            other=0.0,
++        )
++        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++        for h in tl.static_range(H):
++            q = tl.load(
++                q_ptr + rows64[:, None] * q_stride_t + h * q_stride_h + d[None, :],
++                mask=row_mask[:, None],
++                other=0.0,
++            )
++            s = tl.dot(q, k_t)
++            w = tl.load(
++                w_ptr + rows64 * w_stride_t + h, mask=row_mask, other=0.0
++            ).to(tl.float32)
++            acc += tl.maximum(s, 0.0) * w[:, None]
++        valid = (cols[None, :] >= ks[:, None]) & (cols[None, :] < ke[:, None])
++        acc = tl.where(valid, acc, float("-inf"))
++        tl.store(
++            out_ptr + rows64[:, None] * out_stride + cols[None, :],
++            acc,
++            mask=row_mask[:, None] & col_mask[None, :],
++        )
++
++
++def bf16_mqa_logits(
++    q: torch.Tensor,
++    weights: torch.Tensor,
++    k: torch.Tensor,
++    ks: torch.Tensor,
++    ke: torch.Tensor,
++) -> torch.Tensor:
++    """FP32 logits `[rows, num_keys]` of `rows` tokens over gathered keys:
++    column `n` of row `m` is the score of key `n` when `ks[m] <= n < ke[m]`,
++    -inf elsewhere (tiles outside every row's range are left unwritten)."""
++    num_rows, num_heads, head_dim = q.shape
++    num_keys = k.shape[0]
++    assert q.stride(-1) == 1 and k.is_contiguous() and k.shape[1] == head_dim
++    logits = torch.empty((num_rows, num_keys), dtype=torch.float32, device=q.device)
++    if num_rows == 0 or num_keys == 0:
++        return logits
++    grid = (cdiv(num_rows, _PREFILL_BLOCK_M), cdiv(num_keys, _PREFILL_BLOCK_N))
++    _bf16_mqa_logits_kernel[grid](
++        q,
++        q.stride(0),
++        q.stride(1),
++        weights,
++        weights.stride(0),
++        k,
++        ks,
++        ke,
++        logits,
++        logits.stride(0),
++        num_rows,
++        num_keys,
++        H=num_heads,
++        D=head_dim,
++        BLOCK_M=_PREFILL_BLOCK_M,
++        BLOCK_N=_PREFILL_BLOCK_N,
++        num_warps=4,
++        num_stages=2,
++    )
++    return logits
++
++
++@triton.jit
++def _bf16_paged_mqa_logits_kernel(
++    q_ptr,
++    q_stride_t,
++    q_stride_h,
++    w_ptr,
++    w_stride_t,
++    cache_ptr,
++    cache_block_stride,
++    cache_entry_stride,
++    page_size,
++    block_table_ptr,
++    block_table_stride,
++    row_ends_ptr,
++    out_ptr,
++    out_stride,
++    H: tl.constexpr,
++    HP: tl.constexpr,
++    D: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    NUM_SPLITS: tl.constexpr,
++):
++    row = tl.program_id(0)
++    split = tl.program_id(1)
++    row64 = row.to(tl.int64)
++    row_end = tl.load(row_ends_ptr + row)
++    h = tl.arange(0, HP)
++    d = tl.arange(0, D)
++    head_mask = h < H
++    q = tl.load(
++        q_ptr + row64 * q_stride_t + h[:, None] * q_stride_h + d[None, :],
++        mask=head_mask[:, None],
++        other=0.0,
++    )
++    w = tl.load(w_ptr + row64 * w_stride_t + h, mask=head_mask, other=0.0).to(
++        tl.float32
++    )
++    for n0 in range(split * BLOCK_N, row_end, NUM_SPLITS * BLOCK_N):
++        pos = n0 + tl.arange(0, BLOCK_N)
++        pos_mask = pos < row_end
++        page = tl.load(
++            block_table_ptr + row64 * block_table_stride + pos // page_size,
++            mask=pos_mask,
++            other=0,
++        ).to(tl.int64)
++        entry = (pos % page_size).to(tl.int64)
++        k_t = tl.load(
++            cache_ptr
++            + page[None, :] * cache_block_stride
++            + entry[None, :] * cache_entry_stride
++            + d[:, None],
++            mask=pos_mask[None, :],
++            other=0.0,
++        )
++        s = tl.dot(q, k_t)
++        logit = tl.sum(tl.maximum(s, 0.0) * w[:, None], axis=0)
++        tl.store(out_ptr + row64 * out_stride + pos, logit, mask=pos_mask)
++
++
++def bf16_paged_mqa_logits(
++    q: torch.Tensor,
++    weights: torch.Tensor,
++    kv_cache: torch.Tensor,
++    block_table: torch.Tensor,
++    row_ends: torch.Tensor,
++    width: int,
++    num_sms: int,
++) -> torch.Tensor:
++    """FP32 logits `[rows, width]` of decode rows straight from the cache
++    pages: column `n < row_ends[r]` of row `r` is the score of the request's
++    key `n` (pages `block_table[r]`); later columns are left unwritten."""
++    num_rows, num_heads, head_dim = q.shape
++    assert q.stride(-1) == 1 and block_table.stride(-1) == 1
++    assert kv_cache.dim() == 3 and kv_cache.stride(-1) == 1
++    assert kv_cache.shape[2] == head_dim and num_heads <= _DOT_MIN_M
++    logits = torch.empty((num_rows, width), dtype=torch.float32, device=q.device)
++    if num_rows == 0:
++        return logits
++    # Static per (rows, width), so CUDA graphs capture one launch shape.
++    num_splits = max(
++        1,
++        min(
++            cdiv(width, _DECODE_BLOCK_N),
++            cdiv(_DECODE_PROGRAMS_PER_SM * num_sms, num_rows),
++        ),
++    )
++    _bf16_paged_mqa_logits_kernel[(num_rows, num_splits)](
++        q,
++        q.stride(0),
++        q.stride(1),
++        weights,
++        weights.stride(0),
++        kv_cache,
++        kv_cache.stride(0),
++        kv_cache.stride(1),
++        kv_cache.shape[1],
++        block_table,
++        block_table.stride(0),
++        row_ends,
++        logits,
++        logits.stride(0),
++        H=num_heads,
++        HP=_DOT_MIN_M,
++        D=head_dim,
++        BLOCK_N=_DECODE_BLOCK_N,
++        NUM_SPLITS=num_splits,
++        num_warps=4,
++    )
++    return logits
++
++
++@functools.cache
++def _num_sms(device: torch.device) -> int:
++    from vllm.utils.platform_utils import num_compute_units
++
++    return num_compute_units(device.index or 0)
++
++
++def _reserve_profile_memory(
++    device: torch.device,
++    head_dim: int,
++    max_model_len: int,
++    total_seq_lens: int,
++) -> None:
++    """Allocate the op's peak transient memory once for the memory profile:
++    the key-gather workspace, the top-k workspace, and the larger of a
++    prefill chunk's FP32 logits and a decode step's."""
++    from vllm.model_executor.layers.indexer_topk import RADIX_TOPK_WORKSPACE_SIZE
++    from vllm.v1.worker.workspace import current_workspace_manager
++
++    current_workspace_manager().get_simultaneous(
++        ((total_seq_lens, head_dim), torch.bfloat16),
++        ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
++    )
++    max_decode_tokens = 0
++    if (cfg := get_current_vllm_config_or_none()) is not None:
++        max_decode_tokens = min(
++            cfg.scheduler_config.max_num_seqs,
++            cfg.scheduler_config.max_num_batched_tokens,
++        ) * (1 + cfg.num_speculative_tokens)
++    logits_bytes = max(
++        envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
++        max_decode_tokens * round_up(max_model_len, 64) * torch.float32.itemsize,
++    )
++    _ = torch.empty(logits_bytes, dtype=torch.uint8, device=device)
++
++
++def _prefill_topk(
++    metadata,
++    kv_cache: torch.Tensor,
++    q: torch.Tensor,
++    weights: torch.Tensor,
++    topk_tokens: int,
++    topk_indices_buffer: torch.Tensor,
++    topk_backend: str,
++) -> None:
++    from vllm.model_executor.layers.indexer_topk import get_indexer_topk
++    from vllm.v1.attention.backends.mla.indexer import dense_logits_rows
++    from vllm.v1.worker.workspace import current_workspace_manager
++
++    prefill = metadata.prefill
++    assert prefill.shardq_gather_indices is None, (
++        "The SM8x BF16 indexer supports no ShardQ prefill"
++    )
++    head_dim = q.shape[-1]
++    max_keys = max(c.max_local_total_seq_lens for c in prefill.chunks)
++    (k_all,) = current_workspace_manager().get_simultaneous(
++        ((max_keys, head_dim), torch.bfloat16)
++    )
++    topk = get_indexer_topk(topk_backend)
++    for chunk in prefill.chunks:
++        assert chunk.pcp_deinterleave_idx is None
++        num_keys = chunk.local_total_seq_lens
++        k = k_all[:num_keys]
++        if not chunk.skip_kv_gather and num_keys > 0:
++            assert chunk.local_cu_seq_lens is not None
++            bf16_index_k_gather(
++                kv_cache,
++                k,
++                chunk.block_table,
++                chunk.local_cu_seq_lens,
++                chunk.num_reqs,
++                chunk.max_seqlen_k,
++            )
++        row_start, row_end = chunk.token_start, chunk.token_end
++        chunk_topk = topk_indices_buffer[row_start:row_end, :topk_tokens]
++        if num_keys == 0 or row_end == row_start:
++            chunk_topk.fill_(-1)
++            continue
++        # Uncompressed logits: each row is num_keys wide.
++        step = dense_logits_rows(num_keys)
++        for sub in range(0, row_end - row_start, step):
++            rows = slice(sub, min(sub + step, row_end - row_start))
++            tokens = slice(row_start + rows.start, row_start + rows.stop)
++            row_ks = chunk.cu_seqlen_ks[rows]
++            row_ke = chunk.cu_seqlen_ke[rows]
++            logits = bf16_mqa_logits(q[tokens], weights[tokens], k, row_ks, row_ke)
++            # Indices relative to each row's start: request-relative positions.
++            topk.forward_prefill(logits, row_ks, row_ke, chunk_topk[rows], topk_tokens)
++            del logits
++
++
++def _decode_topk(
++    metadata,
++    kv_cache: torch.Tensor,
++    q: torch.Tensor,
++    weights: torch.Tensor,
++    topk_tokens: int,
++    max_model_len: int,
++    topk_indices_buffer: torch.Tensor,
++    topk_backend: str,
++) -> None:
++    from vllm.model_executor.layers.indexer_topk import get_indexer_topk
++
++    decode = metadata.decode
++    rows = metadata.num_decode_tokens
++    assert decode.global_seq_lens is None, "SM8x BF16 indexer: no DCP"
++    assert not decode.requires_padding, (
++        "SM8x BF16 indexer: decode rows must be flattened (one row per token)"
++    )
++    # One row per decode token: its own causal length and block table row
++    # (flattened MTP decode), or one token per request (plain decode).
++    row_ends = decode.seq_lens.reshape(-1)
++    assert row_ends.numel() == rows, (
++        f"SM8x BF16 indexer expects one decode row per token, got "
++        f"seq_lens {tuple(decode.seq_lens.shape)} for {rows} tokens"
++    )
++    assert row_ends.dtype == torch.int32
++    block_table = decode.block_table[:rows]
++    # Capture runs with max_seq_len == max_model_len: graphs see full rows.
++    width = min(round_up(max_model_len, 4), round_up(max(metadata.max_seq_len, 1), 64))
++    logits = bf16_paged_mqa_logits(
++        q[:rows],
++        weights[:rows],
++        kv_cache,
++        block_table,
++        row_ends,
++        width,
++        _num_sms(q.device),
++    )
++    get_indexer_topk(topk_backend)(
++        logits,
++        row_ends,
++        1,
++        topk_indices_buffer[:rows, :topk_tokens],
++        topk_tokens,
++        metadata.max_seq_len,
++    )
++
++
++def sm8x_bf16_sparse_attn_indexer(
++    hidden_states: torch.Tensor,
++    k_cache_prefix: str,
++    kv_cache: torch.Tensor,
++    q: torch.Tensor,
++    k: torch.Tensor | None,
++    weights: torch.Tensor,
++    topk_tokens: int,
++    max_model_len: int,
++    total_seq_lens: int,
++    topk_indices_buffer: torch.Tensor,
++    skip_k_cache_insert: bool,
++    skip_topk_buffer_clear: bool,
++    topk_backend: str,
++) -> torch.Tensor:
++    """The SM8x BF16 body of the `sparse_attn_indexer` op (see module doc).
++
++    q: `[tokens, heads, head_dim]` BF16 queries; k: `[tokens, head_dim]` BF16
++    keys to insert; weights: `[tokens, heads]` head weights (scale folded in).
++    """
++    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
++
++    assert q.dtype == torch.bfloat16 and q.dim() == 3, (
++        "The SM8x indexer takes BF16 queries [tokens, heads, head_dim]; FP8/FP4 "
++        "indexers need DeepGEMM (SM90+)"
++    )
++    head_dim = q.shape[-1]
++    attn_metadata = get_forward_context().attn_metadata
++    if not isinstance(attn_metadata, dict):
++        # Profiling run: reserve the transient memory of a real step.
++        _reserve_profile_memory(q.device, head_dim, max_model_len, total_seq_lens)
++        return topk_indices_buffer
++    metadata = attn_metadata[k_cache_prefix]
++    assert isinstance(metadata, DeepseekV32IndexerMetadata)
++    assert kv_cache.dtype == torch.bfloat16, "SM8x indexer needs a BF16 K cache"
++
++    slot_mapping = metadata.slot_mapping
++    num_tokens = slot_mapping.shape[0]
++    if not skip_k_cache_insert:
++        assert k is not None
++        bf16_index_k_cache_write(k[:num_tokens], kv_cache, slot_mapping)
++
++    if not skip_topk_buffer_clear:
++        topk_indices_buffer[: hidden_states.shape[0]] = -1
++    if metadata.prefill is not None and metadata.prefill.chunks:
++        _prefill_topk(
++            metadata,
++            kv_cache,
++            q,
++            weights,
++            topk_tokens,
++            topk_indices_buffer,
++            topk_backend,
++        )
++    if metadata.num_decodes > 0 and metadata.num_decode_tokens > 0:
++        assert metadata.decode is not None
++        _decode_topk(
++            metadata,
++            kv_cache,
++            q,
++            weights,
++            topk_tokens,
++            max_model_len,
++            topk_indices_buffer,
++            topk_backend,
++        )
++    return topk_indices_buffer

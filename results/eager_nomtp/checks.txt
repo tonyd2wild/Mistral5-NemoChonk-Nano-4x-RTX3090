@@ -1,0 +1,19 @@
+[PASS] chat_math: 9.7s, 104 tok, content='25'
+[PASS] chat_code: 15.8s, 189 tok, content='def fib(n):\n    if n < 0:\n        raise ValueError("n must be non-negative")\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a'
+[PASS] chat_plain: 5.9s, 69 tok, content='Canberra'
+[PASS] tool_auto_weather: 5.4s [('get_weather', '{"city": "Paris", "unit": "celsius"}')]
+[PASS] tool_auto_calc: 12.8s [('calculate', '{"expression": "123456 * 789"}')]
+[PASS] tool_forced_function: 57.4s [('get_weather', '{"city": "Tokyo", "unit": "celsius"}')]
+[PASS] tool_required: 14.8s [('web_search', '{"query": "NVIDIA DGX Spark recent news latest 2025 2026", "max_results": 8}'), ('web_search', '{"query": "DGX Spark reviews price availability shipping news", "max_results": 8}')]
+[PASS] tool_parallel_two_cities: 9.5s [('get_weather', '{"city": "Paris", "unit": "celsius"}'), ('get_weather', '{"city": "Tokyo", "unit": "celsius"}')]
+[PASS] tool_auto_none_needed: 7.6s content='Bonjour !' calls=[]
+[PASS] tool_choice_none: 4.8s calls=[] content='I’ll check the current weather in Paris using Celsius.'
+[PASS] tool_result_followup: 6.5s content='Right now in Paris, it’s **7°C** with **light rain**.'
+[PASS] tool_streaming: 4.7s name=get_weather args='{"city": "Berlin", "unit": "fahrenheit"}'
+[PASS] reasoning_none: HTTP 400: {"error":{"message":"reasoning_effort should be one of ['low', 'high', 'max'].","type":"BadRequestError","param":null,"code":400}}
+[PASS] reasoning_low: 4.4s reasoning_tokens=51 reasoning_chars=158 content='5 cents.'
+[PASS] reasoning_high: 13.6s reasoning_tokens=158 reasoning_chars=520 content='**5 cents.** The bat costs 105 cents, so the total is 110 cents and the differen'
+[PASS] reasoning_max: 12.3s reasoning_tokens=158 reasoning_chars=552 content='The ball costs **5 cents**.'
+[PASS] vision: 11.3s content='The image has a white background with two solid shapes: a large **red circle** on the left and a **blue square** on the right. In the upper-right corner, bold black text reads **“NEMO 42”**.'
+
+17/17 passed

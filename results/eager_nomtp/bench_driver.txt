@@ -1,0 +1,4 @@
+== p1 nomtp 14:32:09
+[3090-nomtp/off/c1] done: auto 0.812, ttft med 0.58s, decode med 14.2 tok/s -> results/categories_3090-nomtp_off_c1_c1t0.json
+[3090-nomtp/off/c4] done: auto 0.863, ttft med 1.66s, decode med 13.9 tok/s, mixed agg med 23.9 tok/s -> results/categories_3090-nomtp_off_c4_c4t0.json
+== done 14:40:19
